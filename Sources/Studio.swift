@@ -67,6 +67,8 @@ final class Studio: ObservableObject {
     @Published private(set) var keptPreviousAudio = false
     @Published var cacheBytes: UInt64 = 0
     @Published var polishing = false
+    @Published var pendingRewrite: String?
+    @Published var lastOrigin: String?
     @Published private(set) var textStyleChoice: BriefStyleChoice = .automatic
     @Published private var briefResults: [UUID: BriefResult] = [:]
 
@@ -114,6 +116,8 @@ final class Studio: ObservableObject {
     private let localComparison: Bool
 
     static let cloudCandidatesPreference = "media-cloud-two-candidates"
+
+    static var hasClaudeKey: Bool { AnthropicKey.read() != nil || ClaudePromptClient.localKey() != nil }
 
     init(presetsURL: URL? = nil, previewRoot: URL? = nil, cloud: StabilityMedia = StabilityMedia(),
          cloudKey: (() -> String?)? = nil, localComparison: Bool = false) {
@@ -373,10 +377,14 @@ final class Studio: ObservableObject {
         }
     }
 
-    func refinePrompt(_ input: String) {
+    func refinePrompt(_ input: String, preview: Bool = false, allowLocalFallback: Bool = false) {
         guard !polishing else { return }
-        if let key = claudeKey ?? ClaudePromptClient.localKey() {
-            requestClaude(input, key: key)
+        if let key = claudeKey ?? AnthropicKey.read() ?? ClaudePromptClient.localKey() {
+            requestClaude(input, key: key, preview: preview)
+            return
+        }
+        if allowLocalFallback {
+            polishPromptLocally(input, preview: preview)
             return
         }
         let panel = NSOpenPanel()
@@ -389,12 +397,12 @@ final class Studio: ObservableObject {
             do {
                 let key = try ClaudePromptClient.readConfiguration(url)
                 claudeKey = key
-                requestClaude(input, key: key)
+                requestClaude(input, key: key, preview: preview)
             } catch { publish(error.localizedDescription, error: true) }
         }
     }
 
-    private func requestClaude(_ input: String, key: String) {
+    private func requestClaude(_ input: String, key: String, preview: Bool) {
         let target = mode
         let previous = editablePrompt
         polishing = true
@@ -406,10 +414,50 @@ final class Studio: ObservableObject {
                     publish("提示词已经修改，可对新版本重新请求 Claude。")
                     return
                 }
-                editablePrompt = revised
-                publish("Claude 已改写提示词 · 可以继续编辑")
+                if preview {
+                    pendingRewrite = revised
+                    publish("Claude 已给出改写建议 · 预览后可采用或放弃")
+                } else {
+                    editablePrompt = revised
+                    publish("Claude 已改写提示词 · 可以继续编辑")
+                }
             } catch { publish(error.localizedDescription, error: true) }
         }
+    }
+
+    private func polishPromptLocally(_ input: String, preview: Bool) {
+        let target = mode
+        let previous = editablePrompt
+        let revised = LocalPromptPolisher.polish(input)
+        guard revised != previous else {
+            publish("本机优化没有需要补充的内容。")
+            return
+        }
+        guard mode == target, editablePrompt == previous else {
+            publish("提示词已经修改，可在新版本上重新优化。")
+            return
+        }
+        if preview {
+            pendingRewrite = revised
+            publish("已用本机规则扩充提示词 · 未联网，可采用或放弃")
+        } else {
+            editablePrompt = revised
+            publish("已用本机规则扩充提示词 · 可以继续编辑")
+        }
+    }
+
+    func acceptRewrite() {
+        guard let revised = pendingRewrite else { return }
+        pendingRewrite = nil
+        guard !working else { return }
+        editablePrompt = revised
+        publish("已采用 Claude 改写 · 可以继续编辑或生成")
+    }
+
+    func discardRewrite() {
+        guard pendingRewrite != nil else { return }
+        pendingRewrite = nil
+        publish("已保留原提示词。")
     }
 
     func create(patch: ClosedRange<Double>? = nil, styleChoice: BriefStyleChoice? = nil, keepCover: Bool = false) {
@@ -419,6 +467,7 @@ final class Studio: ObservableObject {
             return
         }
         let isBrief = mode == .text
+        lastOrigin = isBrief ? "来自：你的描述「\(String(envelope.prompt.prefix(min(18, envelope.prompt.count))))\(envelope.prompt.count > 18 ? "…" : "")」" : nil
         let reading = isBrief ? BriefReading(envelope.prompt) : nil
         let arrangement = patch == nil ? reading.map { arrangeBrief($0, selection: styleChoice ?? textStyleChoice) } : nil
         var settings = arrangement?.request ?? envelope

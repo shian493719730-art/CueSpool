@@ -61,7 +61,13 @@ private struct HomePanel: View {
     @Environment(\.openWindow) private var openWindow
     @State private var showBriefOptions = false
     @State private var showRevision = false
+    @State private var showOptimizeConfirm = false
     let openProfessional: () -> Void
+
+    private var rewritePresented: Binding<Bool> {
+        Binding(get: { studio.pendingRewrite != nil },
+                set: { if !$0 { studio.discardRewrite() } })
+    }
 
     private var inputText: Binding<String> {
         Binding(get: { studio.editablePrompt }, set: { studio.editablePrompt = $0 })
@@ -90,6 +96,8 @@ private struct HomePanel: View {
         }
         .padding(.horizontal, 15).padding(.vertical, 12)
         .frame(maxHeight: .infinity, alignment: .center)
+        .sheet(isPresented: $showOptimizeConfirm) { optimizeSheet }
+        .sheet(isPresented: rewritePresented) { rewriteSheet }
     }
 
     private var input: some View {
@@ -104,6 +112,24 @@ private struct HomePanel: View {
                     .accessibilityIdentifier("music-brief")
                     .disabled(studio.working || (studio.mode == .video && studio.videoAnalysis == nil))
                     .onSubmit { if studio.canGenerate { studio.create() } }
+                Button {
+                    if Studio.hasClaudeKey {
+                        showOptimizeConfirm = true
+                    } else {
+                        studio.refinePrompt(studio.editablePrompt, preview: true, allowLocalFallback: true)
+                    }
+                } label: {
+                    Image(systemName: studio.polishing ? "ellipsis.circle" : "wand.and.stars")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(studio.polishing ? deckMuted : deckAmber)
+                }
+                .buttonStyle(.plain)
+                .disabled(studio.polishing || studio.working || studio.editablePrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                          || studio.editablePrompt.utf8.count > 4_000
+                          || (studio.mode == .video && studio.videoAnalysis == nil))
+                .accessibilityLabel("优化提示词")
+                .accessibilityIdentifier("optimize-prompt")
+                .help(Studio.hasClaudeKey ? "让 Claude 改写配乐说明，采用前可预览" : "用本机规则扩充配乐说明，不联网，采用前可预览")
             }
             .padding(.horizontal, 9).frame(height: 32).deckWell()
             HStack(spacing: 8) {
@@ -122,6 +148,51 @@ private struct HomePanel: View {
             .frame(height: 13, alignment: .leading)
             .padding(.horizontal, 2)
         }
+    }
+
+    private var optimizeSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("使用 Claude 优化提示词？").font(.headline)
+            Text("将把当前配乐说明发送至 Anthropic，按你的账户费率计费。视频和音轨留在本机。改写结果先预览，由你决定是否采用。")
+                .foregroundStyle(deckMuted).fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                Text(studio.editablePrompt)
+                    .font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }.frame(maxHeight: 120).deckWell()
+            HStack {
+                Spacer()
+                Button("取消") { showOptimizeConfirm = false }.keyboardShortcut(.cancelAction)
+                Button("发送并优化") {
+                    showOptimizeConfirm = false
+                    studio.refinePrompt(studio.editablePrompt, preview: true)
+                }
+                .buttonStyle(KeyFace(emphasis: true, small: true))
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("optimize-send")
+            }
+        }.padding(18).frame(width: 400).deckSheet()
+    }
+
+    private var rewriteSheet: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Claude 改写建议").font(.headline)
+            ScrollView {
+                Text(studio.pendingRewrite ?? "")
+                    .font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+            }.frame(maxHeight: 160).deckWell()
+            Text("采用后会替换输入框中的内容，仍可继续编辑。原提示词不会被保留。")
+                .font(.caption).foregroundStyle(deckMuted).fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("放弃", action: studio.discardRewrite).keyboardShortcut(.cancelAction)
+                Button("采用提示词", action: studio.acceptRewrite)
+                    .buttonStyle(KeyFace(emphasis: true, small: true))
+                    .keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("optimize-accept")
+            }
+        }.padding(18).frame(width: 420).deckSheet()
     }
 
     private var transport: some View {
